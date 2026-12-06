@@ -107,7 +107,15 @@ class ReportSlipResponse(BaseModel):
     actual_g: int
     returned_g: int = Field(description="少领退回可领量的克数")
     replayed: bool = Field(description="true=同单同重量重报，直接回放原结果")
-    available_g_after: int
+    receipt_source: str = Field(
+        description=(
+            "stored=回执取自首报落盘存档（可领量与整账是首报当时的快照）；"
+            "current=旧卷已回报但缺首报回执的旧单，所附可领量与整账取自现账"
+        )
+    )
+    available_g_after: int = Field(
+        description="首报当时（或旧单现账）该户的可领量；存档重报时为首报快照值"
+    )
     batch_status: BatchStatus
 
 

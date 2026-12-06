@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 
 import pytest
@@ -298,7 +299,181 @@ def test_unknown_resources_and_validation(client):
     ).status_code == 422
 
 
-# ---------- 7. 重启续办：同库文件重新初始化后账目完整 ----------
+# ---------- 8. 同额重报回放首报整份回执：新桶/新单/封账/重启后仍拿首报快照 ----------
+
+
+def test_replay_returns_stored_first_receipt_despite_later_changes(tmp_path, monkeypatch):
+    db = tmp_path / "replay.db"
+    monkeypatch.setenv("OILSHOP_DB", str(db))
+    from app import main
+    from app.database import init_db
+
+    with TestClient(main.app) as c:
+        _open(c, [
+            {"household_no": 1, "net_seed_g": 300},
+            {"household_no": 2, "net_seed_g": 700},
+        ])
+        _barrel(c, 1, 1000)  # 户1 floor 300
+        _slip(c, 1, 200)
+        first = _report(c, 1, 180)  # 少领 20，户1 可领回到 120
+        assert first["replayed"] is False
+        assert first["receipt_source"] == "stored"
+        assert first["available_g_after"] == 120
+        assert first["batch_status"]["total_oil_g"] == 1000
+        assert first["batch_status"]["pending_slips"] == []
+
+        # 后来记新桶（份额涨到 600）、开别的待办领单、再封账
+        _barrel(c, 2, 1000)  # 户1 floor 600
+        other = _slip(c, 2, 100)
+        c.post("/api/batch/close", json={"force": True})
+        st_now = c.get("/api/status").json()
+        assert st_now["total_oil_g"] == 2000
+        assert st_now["pending_slips"] == [other["slip_no"]]
+        assert _hv(st_now, 1)["available_g"] != 120  # 现账已变
+
+    # 重启服务后同额重报
+    init_db()
+    with TestClient(main.app) as c2:
+        replay = _report(c2, 1, 180)
+        assert replay["replayed"] is True
+        assert replay["receipt_source"] == "stored"
+        # 整份回包与首报一致（仅 replayed 翻为 true）
+        assert replay["slip_no"] == first["slip_no"]
+        assert replay["household_no"] == first["household_no"]
+        assert replay["reserved_g"] == first["reserved_g"]
+        assert replay["actual_g"] == first["actual_g"]
+        assert replay["returned_g"] == first["returned_g"]
+        assert replay["available_g_after"] == first["available_g_after"] == 120
+        assert replay["batch_status"] == first["batch_status"]
+        # 快照停在首报当时：仍是 1000g、无待办、批次 open
+        assert replay["batch_status"]["total_oil_g"] == 1000
+        assert replay["batch_status"]["status"] == "open"
+        assert replay["batch_status"]["pending_slips"] == []
+
+        # 再重报一次，结果稳定不变
+        replay2 = _report(c2, 1, 180)
+        assert replay2 == replay
+
+        # 改报仍退回，账目不动
+        r = _report(c2, 1, 190, expected=409)
+        assert "改报" in r["detail"]
+        st = c2.get("/api/status").json()
+        assert _hv(st, 1)["taken_g"] == 180
+        assert len(st["slips"]) == 2  # 没有新增任何领单
+
+
+# ---------- 9. 首报写入失败：实领与回执整体回滚，领单仍待回报、预留照旧 ----------
+
+
+def test_first_report_atomic_when_receipt_write_fails(tmp_path, monkeypatch):
+    db = tmp_path / "atomic.db"
+    monkeypatch.setenv("OILSHOP_DB", str(db))
+    from app import main
+
+    with TestClient(main.app, raise_server_exceptions=False) as c:
+        _open(c, [{"household_no": 1, "net_seed_g": 100}])
+        _barrel(c, 1, 100)
+        _slip(c, 1, 40)
+
+        # 模拟回执存档写入失败：触发器让 slip_receipt 的 INSERT 必报错
+        with sqlite3.connect(str(db)) as raw:
+            raw.execute(
+                "CREATE TRIGGER fail_receipt_insert BEFORE INSERT ON slip_receipt "
+                "BEGIN SELECT RAISE(ABORT, 'injected receipt write failure'); END"
+            )
+
+        r = c.post("/api/slips/report", json={"slip_no": 1, "actual_g": 30})
+        assert r.status_code == 500, r.text
+
+        # 整体回滚：领单仍 pending，实领未记，预留照旧，无回执存档
+        st = c.get("/api/status").json()
+        slip = st["slips"][0]
+        assert slip["status"] == "pending"
+        assert slip["actual_g"] is None
+        h1 = _hv(st, 1)
+        assert h1["reserved_g"] == 40
+        assert h1["taken_g"] == 0
+        assert h1["available_g"] == 60
+
+        with sqlite3.connect(str(db)) as raw:
+            n = raw.execute("SELECT COUNT(*) FROM slip_receipt").fetchone()[0]
+            assert n == 0
+
+        # 撤掉故障后同额重报可正常首报，再同额重报走存档回放
+        with sqlite3.connect(str(db)) as raw:
+            raw.execute("DROP TRIGGER fail_receipt_insert")
+        first = _report(c, 1, 30)
+        assert first["replayed"] is False
+        assert first["receipt_source"] == "stored"
+        assert first["returned_g"] == 10
+        replay = _report(c, 1, 30)
+        assert replay["replayed"] is True
+        assert replay["receipt_source"] == "stored"
+        assert replay["available_g_after"] == first["available_g_after"]
+        assert replay["batch_status"] == first["batch_status"]
+
+
+# ---------- 10. 旧卷兼容：已回报但缺首报回执的旧单，同额重报按现账补算 ----------
+
+
+def test_legacy_reported_slip_without_receipt_replays_from_current_ledger(
+    tmp_path, monkeypatch
+):
+    db = tmp_path / "legacy.db"
+    monkeypatch.setenv("OILSHOP_DB", str(db))
+    from app import main
+    from app.database import init_db
+
+    with TestClient(main.app) as c:
+        _open(c, [{"household_no": 1, "net_seed_g": 100}])
+        _barrel(c, 1, 100)  # 户1 floor 100
+        _slip(c, 1, 40)
+        first = _report(c, 1, 30)  # 退回 10，可领 70
+        assert first["receipt_source"] == "stored"
+
+    # 模拟旧卷：删掉首报回执存档，只保留已回报的领单
+    with sqlite3.connect(str(db)) as raw:
+        raw.execute("DELETE FROM slip_receipt")
+        assert raw.execute("SELECT COUNT(*) FROM slip_receipt").fetchone()[0] == 0
+        row = raw.execute(
+            "SELECT status, actual_g, reserved_g FROM slip WHERE slip_no = 1"
+        ).fetchone()
+        assert row == ("reported", 30, 40)
+
+    # 旧账之后又记了新桶、封了账（floor 随总油重算后封账，可领量随之变化）
+    init_db()  # 旧卷上幂等补建 slip_receipt 表
+    with TestClient(main.app) as c2:
+        _barrel(c2, 2, 100)  # 户1 floor 200，现账可领 170
+        c2.post("/api/batch/close", json={})
+        st_now = c2.get("/api/status").json()
+        assert st_now["status"] == "closed"
+        avail_now = _hv(st_now, 1)["available_g"]
+        assert avail_now == 170
+
+        replay = _report(c2, 1, 30)
+        assert replay["replayed"] is True
+        assert replay["receipt_source"] == "current"  # 标明取自现账
+        assert replay["actual_g"] == 30                 # 原实领
+        assert replay["returned_g"] == 10               # 原退回量
+        assert replay["available_g_after"] == avail_now
+        assert replay["batch_status"] == st_now
+
+        # 现账回放不落新存档：下一次重报仍是 current 口径，且账目无变化
+        with sqlite3.connect(str(db)) as raw:
+            assert raw.execute("SELECT COUNT(*) FROM slip_receipt").fetchone()[0] == 0
+        again = _report(c2, 1, 30)
+        assert again["receipt_source"] == "current"
+        assert again == replay
+
+        # 改报仍退回，账目不动
+        r = _report(c2, 1, 35, expected=409)
+        assert "改报" in r["detail"]
+        st = c2.get("/api/status").json()
+        assert _hv(st, 1)["taken_g"] == 30
+        assert len(st["slips"]) == 1
+
+
+# ---------- 11. 重启续办：同库文件重新初始化后账目完整 ----------
 
 
 def test_persistence_across_restart(tmp_path, monkeypatch):

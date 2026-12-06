@@ -47,6 +47,14 @@ CREATE TABLE IF NOT EXISTS slip (
 );
 
 CREATE INDEX IF NOT EXISTS idx_slip_household ON slip(household_no, status);
+
+-- 首报回执存档：与 slip 的实领更新同事务写入，同额重报原样回放。
+-- 旧卷没有本表时由 init_db 的 CREATE TABLE IF NOT EXISTS 补建，旧账不动。
+CREATE TABLE IF NOT EXISTS slip_receipt (
+    slip_no      INTEGER PRIMARY KEY REFERENCES slip(slip_no),
+    receipt_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
 """
 
 

@@ -4,7 +4,9 @@
 - 封账前份额 floor(total_oil * net_seed / total_seed)，向下取整；
 - 可领量 = 份额 - 实领 - 待回报预留；
 - 封账时停记新油，取整余下的克按（余数降序、户号升序）每户补 1 克；
-- 同单同重量重报回放原结果，改报/超预留拒绝且不改账；
+- 同单同重量重报回放首报整份回执（含当时可领量与整账快照，仅 replayed=true），
+  改报/超预留拒绝且不改账；首报实领与回执存档在同一事务入账，任一失败整体回滚；
+  旧卷已回报但缺回执存档的旧单，同额重报按现账补算并标明 receipt_source=current；
 - 所有写操作在 BEGIN IMMEDIATE 事务内完成，并发开单不会超领。
 """
 
@@ -260,6 +262,15 @@ def create_slip(req: schemas.CreateSlipRequest) -> schemas.CreateSlipResponse:
 
 
 def report_slip(req: schemas.ReportSlipRequest) -> schemas.ReportSlipResponse:
+    """回报实领。
+
+    - 首报：实领 ≤ 预留，实领更新与首报整份回执在同一事务落盘，
+      任一写入失败整体回滚，领单仍待回报、预留照旧；
+    - 同额重报：有存档则原样回放首报回包（仅 replayed=true），
+      不受后续新桶/新领单/封账/重启影响；旧卷缺存档的旧单按现账补算，
+      receipt_source=current；
+    - 改报（重量与首报不符）/ 超预留：409 且不改账。
+    """
     from .database import immediate_tx
 
     with immediate_tx() as conn:
@@ -270,43 +281,76 @@ def report_slip(req: schemas.ReportSlipRequest) -> schemas.ReportSlipResponse:
         if slip is None:
             raise NotFound(f"领单号 {req.slip_no} 不存在")
 
-        # 同单重报：同重量回放原结果；改报退回且不改账
+        # 已回报的领单：同重量重报，改报退回且不改账
         if slip["status"] == "reported":
             if req.actual_g != slip["actual_g"]:
                 raise Conflict(
                     f"领单 {req.slip_no} 已按 {slip['actual_g']} 克报过实领，"
                     "改报被退回，账目未变"
                 )
-            replayed = True
-            returned = slip["reserved_g"] - slip["actual_g"]
-        else:
-            if req.actual_g > slip["reserved_g"]:
-                raise Conflict(
-                    f"实领 {req.actual_g} 克超过领单 {req.slip_no} 预留 "
-                    f"{slip['reserved_g']} 克，退回且不改账"
+
+            receipt_row = conn.execute(
+                "SELECT receipt_json FROM slip_receipt WHERE slip_no = ?",
+                (req.slip_no,),
+            ).fetchone()
+
+            if receipt_row is not None:
+                # 有首报存档：原样回放整份回包，只把 replayed 置为 true
+                receipt = schemas.ReportSlipResponse.model_validate_json(
+                    receipt_row["receipt_json"]
                 )
-            conn.execute(
-                "UPDATE slip SET status = 'reported', actual_g = ?, reported_at = ? "
-                "WHERE slip_no = ?",
-                (req.actual_g, _now(), req.slip_no),
+                return receipt.model_copy(update={"replayed": True})
+
+            # 旧卷兼容：旧单已回报但缺首报回执，按现账补算并标明来源
+            returned = slip["reserved_g"] - slip["actual_g"]
+            return schemas.ReportSlipResponse(
+                slip_no=req.slip_no,
+                household_no=slip["household_no"],
+                reserved_g=slip["reserved_g"],
+                actual_g=slip["actual_g"],
+                returned_g=returned,
+                replayed=True,
+                receipt_source="current",
+                available_g_after=_available(conn, slip["household_no"]),
+                batch_status=build_status(conn),
             )
-            replayed = False
-            returned = slip["reserved_g"] - req.actual_g
 
-        available_now = _available(conn, slip["household_no"])
-        status = build_status(conn)
-        actual = slip["actual_g"] if replayed else req.actual_g
+        # 首报：超预留退回且不改账
+        if req.actual_g > slip["reserved_g"]:
+            raise Conflict(
+                f"实领 {req.actual_g} 克超过领单 {req.slip_no} 预留 "
+                f"{slip['reserved_g']} 克，退回且不改账"
+            )
 
-    return schemas.ReportSlipResponse(
-        slip_no=req.slip_no,
-        household_no=slip["household_no"],
-        reserved_g=slip["reserved_g"],
-        actual_g=actual,
-        returned_g=returned,
-        replayed=replayed,
-        available_g_after=available_now,
-        batch_status=status,
-    )
+        now = _now()
+        # 1/2 先写实领；与下面的回执存档同事务，任一失败整体回滚
+        conn.execute(
+            "UPDATE slip SET status = 'reported', actual_g = ?, reported_at = ? "
+            "WHERE slip_no = ?",
+            (req.actual_g, now, req.slip_no),
+        )
+
+        returned = slip["reserved_g"] - req.actual_g
+        receipt = schemas.ReportSlipResponse(
+            slip_no=req.slip_no,
+            household_no=slip["household_no"],
+            reserved_g=slip["reserved_g"],
+            actual_g=req.actual_g,
+            returned_g=returned,
+            replayed=False,
+            receipt_source="stored",
+            available_g_after=_available(conn, slip["household_no"]),
+            batch_status=build_status(conn),
+        )
+
+        # 2/2 首报回执整份存档（与实领更新同一事务一并提交）
+        conn.execute(
+            "INSERT INTO slip_receipt (slip_no, receipt_json, created_at) "
+            "VALUES (?, ?, ?)",
+            (req.slip_no, receipt.model_dump_json(), now),
+        )
+
+    return receipt
 
 
 def close_batch(req: schemas.CloseBatchRequest) -> schemas.CloseBatchResponse:
